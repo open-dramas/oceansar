@@ -61,6 +61,16 @@ def factorization_scene_time(cfg, params, elapsed_time):
     return np.asarray(elapsed_time, dtype=float)+params.get('scene_time_offset', 0.)
 
 
+def frozen_ocean_advection_enabled(cfg):
+    """Whether the frozen snapshot is carried by the saved ocean current."""
+    return cfg.ocean.frozen_ocean and getattr(cfg.ocean, 'advect_frozen_ocean', False)
+
+
+def frozen_ocean_advection_time(params, elapsed_time):
+    """Time from scene centre, independent of the internal ScanSAR guards."""
+    return elapsed_time + params['az0'] / params['v_ground']
+
+
 def factorization_current_range(cfg, params, surface, elapsed_time,
                                  sin_incidence, sin_azimuth):
     """Return deterministic current displacement projected into slant range.
@@ -68,7 +78,8 @@ def factorization_current_range(cfg, params, surface, elapsed_time,
     Parameters
     ----------
     cfg : ConfigFile
-        ocean.frozen_ocean controls the scene clock; optional
+        ocean.frozen_ocean controls the scene clock, advect_frozen_ocean
+        allows current motion with that clock frozen, and optional
         srg.factorize_current (default True) enables this reference term.
     params : dict
         Scene-clock offsets used by factorization_scene_time, in seconds.
@@ -98,13 +109,15 @@ def factorization_current_range(cfg, params, surface, elapsed_time,
     the full grid. This demodulates the known carrier AND removes its range
     drift before interpolation, without changing physical current or the
     random sequence, coherence time, coarse sampling rate or guard count.
-    At broadside, f_current=-2*Ux*sin(theta)/lambda. A frozen snapshot has no
-    growing U*t term; its constant displacement is still projected through
-    the time-varying azimuth geometry. Residual within-block/swath projection
-    differences remain in the coarse fields.
+    At broadside, f_current=-2*Ux*sin(theta)/lambda. A stationary frozen
+    snapshot uses only its fixed displacement. An advected snapshot adds
+    current displacement relative to scene centre. Residual within-block
+    and across-swath projection differences remain in the coarse fields.
     """
     ux, uy = np.asarray(surface.current, dtype=float)
     time = factorization_scene_time(cfg, params, elapsed_time)
+    if frozen_ocean_advection_enabled(cfg):
+        time += frozen_ocean_advection_time(params, elapsed_time)
     result = time*(ux*np.asarray(sin_incidence)+uy*np.asarray(sin_azimuth))
     return result if getattr(cfg.srg, 'factorize_current', True) else np.zeros_like(result)
 

@@ -101,6 +101,7 @@ class RadarSurface:
                 surface.wind_fetch, srg.scat_bragg_spec, srg.scat_bragg_spread,
                 srg.scat_bragg_d, use_lut=False,
                 unresolved_tilt=getattr(srg, 'bragg_unresolved_tilt', False),
+                unresolved_velocity=getattr(srg, 'bragg_unresolved_velocity', True),
                 surface_cutoff_wl=self.cfg.ocean.cutoff_wl)
         if srg.scat_spec_enable:
             if self.specular_mode == 'kodis':
@@ -126,13 +127,15 @@ class RadarSurface:
             self.specular, az, slant, self.inc_angle, surface.Dz, surface.Diffx, surface.Diffy,
             surface.Diffxx, surface.Diffyy, surface.Diffxy)
         if self.bragg is None:
-            return spec_field, (None,) * len(self.pols)
+            return spec_field, (None,) * len(self.pols), (None,) * len(self.pols)
         if fixed_look:
-            powers = self.bragg.rcs_fixed_look(az, surface.Diffx, surface.Diffy,
-                                               surface.rmss_x, surface.rmss_y)
+            powers, velocity = self.bragg.rcs_fixed_look(
+                az, surface.Diffx, surface.Diffy, surface.rmss_x, surface.rmss_y, return_velocity=True)
         else:
-            powers = self.bragg.rcs(az, surface.Diffx, surface.Diffy)
-        return spec_field, powers if self.pol == 'dp' else (powers,)
+            powers, velocity = self.bragg.rcs(az, surface.Diffx, surface.Diffy, return_velocity=True)
+        if self.pol != 'dp':
+            powers, velocity = (powers,), (velocity,)
+        return spec_field, powers, velocity if velocity is not None else (None,) * len(self.pols)
 
     def _observe(self, az_deg, keep_fields=False, *, snapshot_cache=None, fixed_look=False):
         surface = self.surface
@@ -146,7 +149,7 @@ class RadarSurface:
         tau = closure.grid_coherence(self.wind_u, surface.dx, self.f0) if self.bragg is not None else np.inf
         lag_coherence = np.exp(-(self.t_step/tau)**2)
         want_fields = self.ntimes > 1 or keep_fields
-        names = ('power', 'orbital_sum', 'orbital_squared', 'bragg_sum', 'lag', 'power_a', 'power_b')
+        names = ('power', 'orbital_sum', 'orbital_squared', 'bragg_sum', 'unresolved_sum', 'lag', 'power_a', 'power_b')
         stats = {pol: dict.fromkeys(names, 0.) for pol in self.pols}
         result = {f'scene_{pol}': None for pol in ('hh', 'vv')}
         result.update({f'NRCS_{pol}': None for pol in ('hh', 'vv')})
@@ -161,6 +164,7 @@ class RadarSurface:
                 tau, (rows, columns), 1/self.t_step, rng=utils.random_generator(self.seed, stream))
                 for stream in ('bragg_negative', 'bragg_positive'))
         previous = {}
+        unresolved_phase = {}
         previous_spec = None
         clip_count = 0
         modulation_minimum = np.inf
@@ -186,23 +190,23 @@ class RadarSurface:
 
             slant = position + lx*surface.Dx + ly*surface.Dy - self.cos_inc*surface.Dz
             if snapshot_cache is None:
-                spec_field, powers = self._facet_scattering(az, slant, fixed_look=fixed_look)
+                spec_field, powers, velocities = self._facet_scattering(az, slant, fixed_look=fixed_look)
                 spec_power = np.abs(spec_field)**2
                 spec_cov = 0j if previous_spec is None else np.sum(spec_field*previous_spec.conjugate())
                 previous_spec = spec_field
             else:
                 key = (self.inc_angle, az)
                 if key not in snapshot_cache:
-                    spec_field, powers = self._facet_scattering(az, slant, fixed_look=fixed_look)
-                    snapshot_cache[key] = np.abs(spec_field)**2, powers
-                spec_power, powers = snapshot_cache[key]
+                    spec_field, powers, velocities = self._facet_scattering(az, slant, fixed_look=fixed_look)
+                    snapshot_cache[key] = np.abs(spec_field)**2, powers, velocities
+                spec_power, powers, velocities = snapshot_cache[key]
                 spec_cov = 0j
             if self.bragg is not None and want_fields:
                 phase = -2j*self.k0*slant
                 cap = 2j*self.k0*c_b*time
                 propagator = np.exp(np.stack((phase-cap, phase+cap)))
             scats = tuple(scatterer.scats(time) for scatterer in scatterers)
-            for pol, power in zip(self.pols, powers):
+            for pol, power, velocity in zip(self.pols, powers, velocities):
                 power_total = np.broadcast_to(spec_power, (rows, columns)).copy()
                 bragg_velocity_sum = 0.
                 if power is not None:
@@ -219,9 +223,16 @@ class RadarSurface:
                 accumulator['orbital_sum'] += np.sum(power_total*radial, dtype=float)
                 accumulator['orbital_squared'] += np.sum(power_total*radial2, dtype=float)
                 accumulator['bragg_sum'] += bragg_velocity_sum
+                if velocity is not None:
+                    accumulator['unresolved_sum'] += np.einsum('bij,bij->', power, velocity, dtype=float)
                 lag = spec_cov
                 if power is not None and want_fields:
                     field = np.sqrt(power)*propagator
+                    if velocity is not None:
+                        if pol not in unresolved_phase:
+                            unresolved_phase[pol] = np.zeros_like(velocity)
+                        field *= np.exp(1j*unresolved_phase[pol])
+                        unresolved_phase[pol] -= (2*self.k0*self.t_step)*velocity
                     if pol in previous:
                         lag += lag_coherence*np.vdot(previous[pol], field)
                     previous[pol] = field
@@ -242,7 +253,7 @@ class RadarSurface:
             modulation_mean=modulation_sum/count, modulation_rms=np.sqrt(modulation_squared/count),
             clipped_fraction=clip_count/count, action_slope=self.slope)
         for pol in ('hh', 'vv'):
-            for key in ('v_r_w', 'sigma_v_r_w', 'v_ATI_', 'surfcoh_ati_', 'doppler_hz_'):
+            for key in ('v_r_w', 'sigma_v_r_w', 'v_ATI_', 'surfcoh_ati_', 'doppler_hz_', 'unresolved_range_rate_'):
                 result[key + pol] = np.nan
         for pol, sums in stats.items():
             total = sums['power']
@@ -250,7 +261,9 @@ class RadarSurface:
                 orbital = sums['orbital_sum']/total
                 result[f'v_r_w{pol}'] = orbital
                 result[f'sigma_v_r_w{pol}'] = np.sqrt(max(0., sums['orbital_squared']/total-orbital**2))
-                result[f'doppler_hz_{pol}'] = -2*self.f0/c*(orbital+sums['bragg_sum']/total)
+                unresolved = sums['unresolved_sum']/total
+                result[f'unresolved_range_rate_{pol}'] = unresolved
+                result[f'doppler_hz_{pol}'] = -2*self.f0/c*(orbital+sums['bragg_sum']/total+unresolved)
             if sums['power_a'] > 0 and sums['power_b'] > 0 and sums['lag'] != 0:
                 result[f'v_ATI_{pol}'] = -np.angle(sums['lag']) / (2*self.k0*self.t_step)
                 result[f'surfcoh_ati_{pol}'] = sums['lag'] / np.sqrt(sums['power_a']*sums['power_b'])
@@ -290,6 +303,7 @@ class RadarSurface:
         shape = (incs.size, azs.size)
         per_pol = {
             'nrcs': 'NRCS_', 'doppler_hz': 'doppler_hz_', 'orbital_range_rate': 'v_r_w',
+            'unresolved_range_rate': 'unresolved_range_rate_',
             'lag_range_rate': 'v_ATI_', 'weighted_orbital_std': 'sigma_v_r_w', 'coherence': 'surfcoh_ati_',
         }
         overall = {'orbital_std': 'sigma_v_r', 'modulation_min': 'modulation_min',
@@ -334,6 +348,7 @@ class RadarSurface:
             result = result.assign_coords(look_azimuth=('azimuth', look_azimuths))
             result.azimuth.attrs.update(units='degree', long_name='Look relative to wind-from direction (0 upwind)')
         result.doppler_hz.attrs.update(units='Hz', long_name='Power-weighted Doppler including Bragg propagation')
+        result.unresolved_range_rate.attrs.update(units='m/s', long_name='Unresolved tilt contribution to the total power-weighted range rate')
         result.nrcs.attrs.update(units='m2/m2', long_name='Mean normalized radar cross section in linear power')
         result.clipped_fraction.attrs.update(units='1', long_name='Fraction of facets with modulation at or below -1')
         return result

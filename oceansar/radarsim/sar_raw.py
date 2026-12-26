@@ -42,6 +42,8 @@ from oceansar.radarsim.factorize_raw import (
     factorize_raw_params,
     factorization_scene_time,
     factorization_current_range,
+    frozen_ocean_advection_enabled,
+    frozen_ocean_advection_time,
     nominal_raw_time_span,
 )
 
@@ -62,6 +64,8 @@ def sar_raw(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
         controlling workspace grouping without changing physical blocks,
         sampling, guard counts or interpolation. ocean.periodic_azimuth_length
         opts into a bounded Fourier period on the chunked backend.
+        With ocean.frozen_ocean=True, ocean.advect_frozen_ocean=True carries
+        the fixed surface and scatterers with the saved ocean current.
     output_file : str or path-like
         Destination RawFile, replaced on a successful rerun as in the original
         interface. Samples are ideal and uncalibrated, with axes
@@ -491,6 +495,9 @@ def sar_raw_standard(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
                           directory=os.path.join(os.path.dirname(output_file), 'ocean_plots'))
 
     t_last_rcs_bragg = -1.
+    unresolved_phase = {}
+    unresolved_step = {}
+    bragg_pols = tuple(name for name, enabled in (('hh', do_hh), ('vv', do_vv)) if enabled)
     last_progress = -1
     NRCS_avg_vv = np.zeros(simpar["az_steps"], dtype=float)
     NRCS_avg_hh = np.zeros(simpar["az_steps"], dtype=float)
@@ -559,7 +566,9 @@ def sar_raw_standard(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
                                           az_span=az_span,
                                           use_lut=use_lut,
                                           unresolved_tilt=getattr(cfg.srg, 'bragg_unresolved_tilt', False),
-                                          surface_cutoff_wl=cfg.ocean.cutoff_wl)
+                                          surface_cutoff_wl=cfg.ocean.cutoff_wl,
+                                          unresolved_velocity=(not cfg.ocean.frozen_ocean and
+                                              getattr(cfg.srg, 'bragg_unresolved_velocity', True)))
         else:
             raise NotImplementedError('RCS model %s for Bragg scattering not implemented' % scat_bragg_model)
 
@@ -594,6 +603,9 @@ def sar_raw_standard(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
 
     info.msg('Computing profiles...')
 
+    advect_frozen_ocean = frozen_ocean_advection_enabled(cfg)
+    if advect_frozen_ocean:
+        current = np.asarray(surface.current, dtype=float)
     for az_step in tqdm(range(simpar["az_steps"])):
 
         ## AZIMUTH & SURFACE UPDATE
@@ -631,14 +643,18 @@ def sar_raw_standard(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
         sr_history -= simpar["sr0"]
         sr_surface = (sr_history - cos_inc*surface.Dz
                          + surface.Dx*sin_inc + surface.Dy*sin_az)
+        if advect_frozen_ocean:
+            dx_current, dy_current = frozen_ocean_advection_time(simpar, t_now) * current
+            sr_surface += dx_current * sin_inc
+            sr_surface += dy_current * sin_az
         if cfg.srg.factorize:
             # Remove both satellite range history and known current drift.
             # Leaving U*t in Dx/Dy while removing only satellite motion shifts
             # the residual ocean band towards coarse-grid Nyquist, potentially
             # aliasing it before interpolation. The identical projected U*t
             # term is restored in sr_surface_fct_full, for phase AND range
-            # delay. Use the ocean clock (fixed for frozen snapshots) and the
-            # actual block direction, not an independent constant-tone clock.
+            # delay. Use the same current displacement and actual block
+            # direction as in the surface range calculation.
             sr_surface_fct_ = sr_history[block_centres, 0] + factorization_current_range(
                 cfg, simpar, surface, t_now, sin_inc[0, 0], sin_az[block_centres, 0])
             sr_surface_fct[az_step] = sr_surface_fct_
@@ -651,6 +667,8 @@ def sar_raw_standard(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
         # case without allocating either of these full-scene arrays.
         wave_dinc = ((surface.Dz * sin_inc + surface.Dx * sin_inc) / simpar["sr0"]
                      if has_cross_track_baseline else None)
+        if advect_frozen_ocean and wave_dinc is not None:
+            wave_dinc += dx_current * sin_inc / simpar["sr0"]
         if az_step == 0:
             if do_hh:
                 scene_hh = np.zeros([int(surface.Ny), int(surface.Nx)], dtype=complex)
@@ -716,36 +734,27 @@ def sar_raw_standard(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
             )
             if update_bragg_rcs:
 
-                if scat_bragg_model == 'romeiser97':
-                    if pol == 'DP':
-                        RCS_bragg_hh, RCS_bragg_vv = rcs_bragg.rcs(az_proj_angle,
-                                                                   surface.Diffx,
-                                                                   surface.Diffy)
-                    elif pol=='hh':
-                        RCS_bragg_hh = rcs_bragg.rcs(az_proj_angle,
-                                                     surface.Diffx,
-                                                     surface.Diffy)
-                    else:
-                        RCS_bragg_vv = rcs_bragg.rcs(az_proj_angle,
-                                                     surface.Diffx,
-                                                     surface.Diffy)
-
+                powers, velocities = rcs_bragg.rcs(az_proj_angle, surface.Diffx, surface.Diffy,
+                                                    return_velocity=True)
+                powers = powers if pol == 'DP' else (powers,)
+                if velocities is not None:
+                    velocities = velocities if pol == 'DP' else (velocities,)
+                    for name, rate in zip(bragg_pols, velocities):
+                        # Each step advances the current phase by the integrated
+                        # unresolved range rate. The Bragg term below is analytic.
+                        unresolved_step[name] = (-2*k0*simpar['t_step'])*rate
+                        if name not in unresolved_phase:
+                            unresolved_phase[name] = np.zeros_like(rate)
                 if use_hmtf:
                     gain = bragg_power_gain(hmtf.modulation(surface, az_proj_angle, hmtf_slope))
-                    if do_hh:
-                        RCS_bragg_hh *= gain
-                    if do_vv:
-                        RCS_bragg_vv *= gain
+                    for power in powers:
+                        power *= gain
 
                 t_last_rcs_bragg = t_now
 
-            if do_hh:
-                NRCS_bragg_hh_instant_avg = np.sum(RCS_bragg_hh) / surface_area
-                NRCS_avg_hh[az_step] += NRCS_bragg_hh_instant_avg
-            if do_vv:
-                NRCS_bragg_vv_instant_avg = np.sum(RCS_bragg_vv) / surface_area
-                NRCS_avg_vv[az_step] += NRCS_bragg_vv_instant_avg
-
+            for name, power in zip(bragg_pols, powers):
+                nrcs_instant = np.sum(power)/surface_area
+                (NRCS_avg_hh if name == 'hh' else NRCS_avg_vv)[az_step] += nrcs_instant
 
             # Doppler phases (Note: Bragg radial velocity taken constant!)
             surf_phase = - (2 * k0) * sr_surface
@@ -761,14 +770,15 @@ def sar_raw_standard(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
             if not cfg.ocean.frozen_ocean:
                 rndscat_m.scats(scene_time, out=bragg_scats[0])
                 rndscat_p.scats(scene_time, out=bragg_scats[1])
-            # Fuse power-to-amplitude conversion into the NumExpr reduction:
-            # sqrt is evaluated in chunks, avoiding another full (2, Ny, Nx)
-            # amplitude array per polarization. Retain RCS power for cached
-            # scattering updates and NRCS statistics; phase remains float64.
-            if do_hh:
-                scene_hh += ne.evaluate('sum(sqrt(RCS_bragg_hh) * exp(1j*phase_bragg) * bragg_scats, axis=0)')
-            if do_vv:
-                scene_vv += ne.evaluate('sum(sqrt(RCS_bragg_vv) * exp(1j*phase_bragg) * bragg_scats, axis=0)')
+            # Keep power cached and fuse power-to-amplitude and phase in NumExpr.
+            for name, RCS_power in zip(bragg_pols, powers):
+                scene = scene_hh if name == 'hh' else scene_vv
+                if name in unresolved_phase:
+                    correction = unresolved_phase[name]
+                    scene += ne.evaluate('sum(sqrt(RCS_power) * exp(1j*(phase_bragg + correction)) * bragg_scats, axis=0)')
+                    correction += unresolved_step[name]
+                else:
+                    scene += ne.evaluate('sum(sqrt(RCS_power) * exp(1j*phase_bragg) * bragg_scats, axis=0)')
 
         # ANTENNA PATTERN
         # FIXME: this assume co-located Tx and Rx, so it will not work for true bistatic configurations
@@ -980,8 +990,10 @@ def sar_raw_standard(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
                 simpar['az_crop_start'],
                 full_count - simpar['az_crop_start'] - simpar['output_az_steps'],
             ], dtype=np.int64)
-        raw_file.__file__.factorization_current_clock = ('fixed ocean snapshot' if cfg.ocean.frozen_ocean
-                                                        else 'elapsed generator time plus scene_time_offset')
+        raw_file.__file__.factorization_current_clock = (
+            'frozen snapshot advected from scene centre' if advect_frozen_ocean else
+            'fixed ocean snapshot' if cfg.ocean.frozen_ocean else
+            'elapsed generator time plus scene_time_offset')
         raw_file.__file__.factorization_current_scene_time_offset_s = float(simpar.get('scene_time_offset', 0.))
         raw_file.__file__.factorization_current_frozen_scene_time_s = float(simpar.get('frozen_scene_time', 0.))
     raw_file.__file__.createVariable('cal_factor', 'f8')

@@ -3,25 +3,32 @@
 import numpy as np
 from scipy.integrate import trapezoid
 
+from oceansar.constants import g
+
 
 # Kleinherenbrink et al. (2026), Harmony Scientific Workbench, Part 1,
 # doi:10.1109/TGRS.2026.3710599, and stereoid's RIM2023 implementation.
 RIM_TILT_CUTOFF_RATIO = .25
 
 
-def unresolved_slope_covariance(density, dx, dy, cutoff_wavenumber, cutoff_wavelength=None):
+def unresolved_slope_covariance(density, dx, dy, cutoff_wavenumber, cutoff_wavelength=None,
+                                *, with_velocity=False):
     """Integrate k_i k_j S(kx, ky) over the unresolved part of the tilt band.
 
     ``density`` returns Cartesian elevation density at (k, azimuth) in scene
     coordinates. The grid retains a rectangle in wavenumber space. Each
     azimuth has its own lower radial bound where it exits that rectangle.
+    With ``with_velocity``, also return Cov(grad(height), -vertical velocity)
+    for a directional travelling spectrum. The horizontal orbital velocity
+    has zero slope covariance in the linear wave model.
     """
     kx_max, ky_max = np.pi/np.array([dx, dy], dtype=float)
     if cutoff_wavelength and cutoff_wavelength != 'auto':
         wave_cutoff = 2*np.pi/float(cutoff_wavelength)
         kx_max, ky_max = min(kx_max, wave_cutoff), min(ky_max, wave_cutoff)
     if cutoff_wavenumber <= min(kx_max, ky_max):
-        return np.zeros((2, 2))
+        covariance = np.zeros((2, 2))
+        return (covariance, np.zeros(2)) if with_velocity else covariance
 
     angle = np.linspace(-np.pi, np.pi, 721)[:, None]
     x, y = np.cos(angle), np.sin(angle)
@@ -30,10 +37,17 @@ def unresolved_slope_covariance(density, dx, dy, cutoff_wavenumber, cutoff_wavel
     fraction = np.linspace(0., 1., 128)
     k = start*(cutoff_wavenumber/start)**fraction
     # The polar area Jacobian contributes one power of k, besides k_i k_j.
-    radial = trapezoid(k**3 * density(k, np.broadcast_to(angle, k.shape)), x=k, axis=1)
+    spectrum = density(k, np.broadcast_to(angle, k.shape))
+    radial = trapezoid(k**3 * spectrum, x=k, axis=1)
     direction = np.concatenate((x, y), axis=1)
     tensor = direction[:, :, None] * direction[:, None, :] * radial[:, None, None]
-    return trapezoid(tensor, x=angle[:, 0], axis=0)
+    covariance = trapezoid(tensor, x=angle[:, 0], axis=0)
+    if not with_velocity:
+        return covariance
+    omega = np.sqrt(g*k + .072e-3*k**3)
+    radial_cross = trapezoid(omega*k**2*spectrum, x=k, axis=1)
+    slope_velocity = trapezoid(radial_cross[:, None]*direction, x=angle[:, 0], axis=0)
+    return covariance, slope_velocity
 
 
 def projected_slope_rms(covariance, azimuth):

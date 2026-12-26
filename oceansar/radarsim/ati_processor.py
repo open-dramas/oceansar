@@ -20,6 +20,7 @@ from oceansar.radarsim.ati_product import (
     Moments, map_rows, real_values, write_ati_archive, write_ati_product,
 )
 from oceansar.radarsim.doppler_plots import plot_ati, plot_ati_matrix, symmetric_limit
+from oceansar.radarsim.factorize_raw import frozen_ocean_advection_enabled
 from oceansar.surfaces import OceanSurface
 from oceansar.surfaces.diagnostics import plot_surface_height, surface_plot_grid
 from oceansar.surfaces.scene import SurfaceScene
@@ -48,7 +49,7 @@ def _smoothed_blocks(read, size, counts, window):
         yield rows, raw[core], values[core]
 
 
-def _surface_diagnostics(surface, scene, incidence, shape, counts, window,
+def _surface_diagnostics(surface, scene, read_velocities, shape, counts, window,
                          edges, image_extent, cfg):
     moments = Moments()
     histograms = np.zeros((2, edges.size - 1), dtype=np.int64) if edges is not None else None
@@ -60,7 +61,7 @@ def _surface_diagnostics(surface, scene, incidence, shape, counts, window,
             preview = np.empty((2, sample_rows.size, columns.size), dtype=np.float32), extent
 
     def read(rows):
-        return _surface_velocities(surface, scene, incidence, rows)[0]
+        return read_velocities(rows)[0]
 
     for rows, raw, smoothed in _smoothed_blocks(read, shape[0], counts, window):
         moments.add(smoothed)
@@ -228,16 +229,32 @@ def ati_process(cfg_file, insar_output_file, ocean_file, output_file, *,
         print(report)
         print(f'Orbital velocity used for ATI timing: {v_orbit:.3f} m/s')
 
+        frozen = getattr(cfg.ocean, 'frozen_ocean', False)
         surface = OceanSurface()
-        surface.load(ocean_file, compute=['D', 'V'] if settings.plot_surface else ['V'])
+        fields = ['D'] if settings.plot_surface else []
+        if not frozen:
+            fields.append('V')
+        surface.load(ocean_file, compute=fields)
         scene = (None if getattr(surface, 'scene_azimuth_length', None) is None
                  else SurfaceScene.from_saved_surface(surface))
-        if scene is None:
+        if scene is None and fields:
             surface.t = 0.
-        surface_shape = surface.Vx.shape if scene is None else (scene.Ny, scene.Nx)
+        surface_shape = (surface.Ny, surface.Nx) if scene is None else (scene.Ny, scene.Nx)
+        if frozen:
+            vx_truth = float(surface.current[0]) if frozen_ocean_advection_enabled(cfg) else 0.
+            vr_truth = vx_truth * np.sin(inc)
+
+            def read_velocities(rows):
+                count = len(range(*rows.indices(surface_shape[0])))
+                shape = (count, surface_shape[1])
+                return np.broadcast_to(vr_truth, shape), np.broadcast_to(vx_truth, shape)
+        else:
+            def read_velocities(rows):
+                return _surface_velocities(surface, scene, inc, rows)
+
         radial, horizontal = Moments(), Moments()
         for rows in map_rows(surface_shape[0], step=1024):
-            vr, vx = _surface_velocities(surface, scene, inc, rows)
+            vr, vx = read_velocities(rows)
             radial.add(vr)
             horizontal.add(vx)
         del vr, vx
@@ -311,7 +328,7 @@ def ati_process(cfg_file, insar_output_file, ocean_file, output_file, *,
     width = max(4*radial_std, .001)
     edges = np.linspace(-abs(radial_mean) - width, abs(radial_mean) + width, 201) if settings.plot_vel_hist else None
     smooth_std, truth_hist, preview = _surface_diagnostics(
-        surface, scene, inc, surface_shape, surface_counts, window, edges, image_extent, settings)
+        surface, scene, read_velocities, surface_shape, surface_counts, window, edges, image_extent, settings)
     # Once the preview exists, the underlying Fourier fields are no longer needed.
     height = None
     if settings.plot_surface:

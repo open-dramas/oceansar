@@ -48,6 +48,8 @@ from oceansar.radarsim.factorize_raw import (
     factorize_raw_params,
     factorization_scene_time,
     factorization_current_range,
+    frozen_ocean_advection_enabled,
+    frozen_ocean_advection_time,
     nominal_raw_time_span,
 )
 
@@ -471,7 +473,9 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
                                           az_span=az_span,
                                           use_lut=use_lut,
                                           unresolved_tilt=getattr(cfg.srg, 'bragg_unresolved_tilt', False),
-                                          surface_cutoff_wl=cfg.ocean.cutoff_wl)
+                                          surface_cutoff_wl=cfg.ocean.cutoff_wl,
+                                          unresolved_velocity=(not cfg.ocean.frozen_ocean and
+                                              getattr(cfg.srg, 'bragg_unresolved_velocity', True)))
         else:
             raise NotImplementedError('RCS model %s for Bragg scattering not implemented' % scat_bragg_model)
 
@@ -479,6 +483,9 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
     block_rows = simpar['block_Ny']
     nrcs = {name: avg for name, avg, enabled in (('hh', NRCS_avg_hh, do_hh),
                                                ('vv', NRCS_avg_vv, do_vv)) if enabled}
+    advect_frozen_ocean = frozen_ocean_advection_enabled(cfg)
+    if advect_frozen_ocean:
+        current = np.asarray(surface.current, dtype=float)
 
     def reference_history(region, track_steps=iter):
         """Keep full-rate range references only for this region's blocks."""
@@ -504,6 +511,9 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
         coarse_reference = np.empty((simpar['az_steps'], nblocks))
         specular_power = np.empty((ny, surface.Nx)) if scat_spec_enable else None
         rcs_cache = {}
+        unresolved_phase = {}
+        unresolved_step = {}
+        phase_per_rate = -2*k0*simpar['t_step']
         last_rcs_time = -1.
         if scat_bragg_enable:
             rndscat_p = (shared_scatterers_p if period is None else
@@ -518,6 +528,8 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
             t_now = az_step * simpar['t_step']
             az_now = simpar['az0'] + t_now * v_ground
             scene_time = factorization_scene_time(cfg, simpar, t_now)
+            if advect_frozen_ocean:
+                dx_current, dy_current = frozen_ocean_advection_time(simpar, t_now) * current
             az = (y - az_now).reshape((ny, 1))
             t_az = -az / simpar['v_ground']
             sin_az_all = np.flip(
@@ -541,11 +553,13 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
                     ocean = ocean_scene.region(
                         slice(region.start + rows.start, region.start + rows.stop),
                         scene_time, rcs_fields)
-                    powers = rcs_bragg.rcs(az_proj_angle[rows], ocean.Diffx, ocean.Diffy)
-                    powers = dict(zip(('hh', 'vv'), powers)) if pol == 'DP' else {next(iter(profiles)): powers}
+                    powers, velocities = rcs_bragg.rcs(
+                        az_proj_angle[rows], ocean.Diffx, ocean.Diffy, return_velocity=True)
+                    powers = powers if pol == 'DP' else (powers,)
+                    velocities = velocities if pol == 'DP' or velocities is None else (velocities,)
                     if use_hmtf:
                         gain = bragg_power_gain(hmtf.modulation(ocean, az_proj_angle[rows], hmtf_slope))
-                    for name, power in powers.items():
+                    for field_index, (name, power) in enumerate(zip(profiles, powers)):
                         if use_hmtf:
                             power *= gain
                         if name not in rcs_cache:
@@ -556,6 +570,11 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
                             storage = np.empty(tuple(shape[i] for i in order), dtype=power.dtype)
                             rcs_cache[name] = storage.transpose(np.argsort(order))
                         rcs_cache[name][:, rows, :] = power
+                        if velocities is not None:
+                            if name not in unresolved_phase:
+                                unresolved_phase[name] = np.zeros_like(rcs_cache[name])
+                                unresolved_step[name] = np.empty_like(rcs_cache[name])
+                            unresolved_step[name][:, rows, :] = phase_per_rate*velocities[field_index]
                     if report_pulse is not None:
                         completed += stop - first
                         report_pulse(az_step, completed, pulse_work, f'Bragg · blocks {stop}/{nblocks}')
@@ -580,6 +599,9 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
                 sr_history -= simpar['sr0']
                 sr_surface = (sr_history - cos_inc * ocean.Dz
                               + ocean.Dx * sin_inc + ocean.Dy * sin_az)
+                if advect_frozen_ocean:
+                    sr_surface += dx_current * sin_inc
+                    sr_surface += dy_current * sin_az
                 local_centres = np.arange(block_rows // 2, nrows, block_rows)
                 reference = sr_history[local_centres, 0] + factorization_current_range(
                     cfg, simpar, geometry_surface, t_now, sin_inc[0, 0], sin_az[local_centres, 0])
@@ -632,10 +654,18 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
                     rndscat_p.scats(scatter_time, index=(rows, slice(None)), out=bragg_scats[1])
                     for name, scene in fields.items():
                         RCS_power = rcs_cache[name][:, rows, :]
-                        scene += ne.evaluate('sum(sqrt(RCS_power) * exp(1j*phase_bragg) * bragg_scats, axis=0)')
+                        if name in unresolved_phase:
+                            # Integrate the signed correction between scattering updates.
+                            correction = unresolved_phase[name][:, rows, :]
+                            scene += ne.evaluate('sum(sqrt(RCS_power) * exp(1j*(phase_bragg + correction)) * bragg_scats, axis=0)')
+                            correction += unresolved_step[name][:, rows, :]
+                        else:
+                            scene += ne.evaluate('sum(sqrt(RCS_power) * exp(1j*phase_bragg) * bragg_scats, axis=0)')
 
                 wave_dinc = ((ocean.Dz * sin_inc + ocean.Dx * sin_inc) / simpar['sr0']
                              if has_cross_track_baseline else None)
+                if advect_frozen_ocean and wave_dinc is not None:
+                    wave_dinc += dx_current * sin_inc / simpar['sr0']
                 tot_dinc = ((inc - inc_angle) + wave_dinc if has_cross_track_baseline else None)
                 beam_pattern = antennas.field(sin_az)
                 for scene in fields.values():
@@ -824,8 +854,10 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
             simpar['az_crop_start'],
             full_count - simpar['az_crop_start'] - simpar['output_az_steps'],
         ], dtype=np.int64)
-    raw_file.__file__.factorization_current_clock = ('fixed ocean snapshot' if cfg.ocean.frozen_ocean
-                                                    else 'elapsed generator time plus scene_time_offset')
+    raw_file.__file__.factorization_current_clock = (
+        'frozen snapshot advected from scene centre' if advect_frozen_ocean else
+        'fixed ocean snapshot' if cfg.ocean.frozen_ocean else
+        'elapsed generator time plus scene_time_offset')
     raw_file.__file__.factorization_current_scene_time_offset_s = float(simpar.get('scene_time_offset', 0.))
     raw_file.__file__.factorization_current_frozen_scene_time_s = float(simpar.get('frozen_scene_time', 0.))
     raw_file.__file__.createVariable('cal_factor', 'f8')

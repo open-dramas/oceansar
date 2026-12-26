@@ -20,6 +20,40 @@ _TILT_NODES, _TILT_WEIGHTS = roots_hermitenorm(21)
 _TILT_WEIGHTS /= np.sqrt(2*np.pi)
 
 
+@njit(inline='always')
+def _lut_cell(value, origin, inverse_step, size):
+    if size == 1:
+        return 0, 0., 1
+    index = min(max(0., (value-origin)*inverse_step), size-1.)
+    lower = min(int(index), size-2)
+    return lower, index-lower, 2
+
+
+@njit
+def _linear_lut(table, incidence, azimuth, transverse, parallel, origin, inverse_steps, n_fields):
+    """Interpolate all requested fields together to reuse the corner weights."""
+    ny, nx = parallel.shape
+    values = np.zeros((n_fields, ny, nx))
+    for y in range(ny):
+        for x in range(nx):
+            i0, fi, ni = _lut_cell(incidence[y, x], origin[0], inverse_steps[0], table.shape[0])
+            a0, fa, na = _lut_cell(azimuth[y, x], origin[1], inverse_steps[1], table.shape[1])
+            t0, ft, _ = _lut_cell(transverse[y, x], origin[2], inverse_steps[2], table.shape[2])
+            p0, fp, _ = _lut_cell(parallel[y, x], origin[3], inverse_steps[3], table.shape[3])
+            for i in range(ni):
+                wi = fi if i else 1.-fi
+                for a in range(na):
+                    wa = fa if a else 1.-fa
+                    for t in range(2):
+                        wt = ft if t else 1.-ft
+                        weight = wi*wa*wt
+                        for field in range(n_fields):
+                            low = table[i0+i, a0+a, t0+t, p0, field]
+                            high = table[i0+i, a0+a, t0+t, p0+1, field]
+                            values[field, y, x] += weight*((1.-fp)*low+fp*high)
+    return values
+
+
 class RCSRomeiser97():
     """ Bragg scattering model (R. Romeiser '97)
 
@@ -44,6 +78,7 @@ class RCSRomeiser97():
         :params az_span: range of a azimuth angles (ground projected) for LUT
         :param use_lut: Precompute a lookup table to accelerate evaluation
         :param unresolved_tilt: Average Bragg power over unresolved along-look slopes
+        :param unresolved_velocity: Include unresolved slope-weighted Bragg range rate
         :param surface_cutoff_wl: Optional wavelength cutoff of the resolved surface
 
     """
@@ -52,7 +87,7 @@ class RCSRomeiser97():
                  wind_U, wind_dir, wind_fetch,
                  sw_spec_func, sw_spread_func, d, numba=True,
                  rmss_x=0.1, rmss_y=0.1, az_span=np.radians(1), use_lut=True, *,
-                 unresolved_tilt=False, surface_cutoff_wl=None):
+                 unresolved_tilt=False, surface_cutoff_wl=None, unresolved_velocity=True):
 
         # Save parameters
         self.wind_U = wind_U
@@ -80,54 +115,56 @@ class RCSRomeiser97():
         self.unresolved_tilt = bool(unresolved_tilt)
         self.tilt_cutoff_wavenumber = RIM_TILT_CUTOFF_RATIO*k0
         self._tilt_covariance = None
+        self._slope_velocity = None
         if self.unresolved_tilt:
-            covariance = unresolved_slope_covariance(
-                self._tilt_spectrum, dx, dy, self.tilt_cutoff_wavenumber, surface_cutoff_wl)
+            moments = unresolved_slope_covariance(
+                self._tilt_spectrum, dx, dy, self.tilt_cutoff_wavenumber, surface_cutoff_wl,
+                with_velocity=unresolved_velocity)
+            covariance, slope_velocity = moments if unresolved_velocity else (moments, None)
             if np.any(covariance):
                 self._tilt_covariance = covariance
-
-        self.use_lut = False
-        if use_lut:
-            lut_slope_step = 0.0025 # hard coded for now
-            lut_Nsigma = 5
+                self._slope_velocity = slope_velocity
+        self.has_unresolved_velocity = self._slope_velocity is not None
+        self.use_lut = bool(use_lut)
+        self._power_fields = 4 if self.pol == 'DP' else 2
+        if self.use_lut:
+            half_span = az_span/2
+            az_step, parallel_step, transverse_step = self._lut_steps(0., half_span)
+            bounds = np.array([rmss_x, rmss_y])
             if self._tilt_covariance is not None:
-                # Bound the rotated resolved slopes over the LUT azimuth span.
-                azimuth = az_span/2 + np.radians(.05)
-                original_x, original_y = rmss_x, rmss_y
-                rmss_x = original_x + min(1., abs(azimuth))*original_y
-                rmss_y = original_y + min(1., abs(azimuth))*original_x
-            lut_N_Diffx =  int(np.max([rmss_x,0.01]) * lut_Nsigma*2 / lut_slope_step)
-            lut_N_Diffy =  int(np.max([rmss_y,0.01]) * lut_Nsigma*2 / lut_slope_step)
-            self.lut_Diffx = (-lut_Nsigma * np.max([rmss_x,0.01]) + np.arange(lut_N_Diffx) * lut_slope_step)[np.newaxis,np.newaxis,:]
-            self.lut_Diffy = (-lut_Nsigma * np.max([rmss_y,0.01]) + np.arange(lut_N_Diffy) * lut_slope_step)[np.newaxis,:, np.newaxis]
-            # Now get range of values of az_angle
-            lut_az_step = np.radians(0.05)
-            self.lut_az = (-az_span/2 + np.arange(-1,int(az_span/lut_az_step)+2) * lut_az_step)[:,np.newaxis,np.newaxis]
-            print("LUT size per incidence plane: %i "% (int(az_span/lut_az_step) * lut_N_Diffx * lut_N_Diffy))
+                bounds += min(1., half_span + az_step)*bounds[::-1]
+            parallel, transverse = [
+                np.linspace(-limit, limit, int(np.ceil(2*limit/step))+1)
+                for limit, step in zip(5*np.maximum(bounds, .01), (parallel_step, transverse_step))]
+            az_limit = half_span + az_step
+            azimuths = np.linspace(-az_limit, az_limit, int(np.ceil(2*az_limit/az_step))+1)
+            inc_min, inc_max = float(np.min(inc_angle)), float(np.max(inc_angle))
+            # Include a midpoint even for narrow swaths and keep wider ones sampled.
+            n_inc = max(3, int(np.ceil((inc_max-inc_min)/np.deg2rad(.5)))+1) if inc_max > inc_min else 1
+            incidences = np.linspace(inc_min, inc_max, n_inc)
+            self._lut_axes = incidences, azimuths, transverse, parallel
+            n_fields = self._power_fields*(1 + self.has_unresolved_velocity)
+            self._lut = np.empty((n_inc, azimuths.size, transverse.size, parallel.size, n_fields))
+            print(f'Bragg LUT grid: {self._lut.shape[:-1]}')
+            try:
+                for i, incidence in enumerate(incidences):
+                    self.inc_angle = incidence
+                    for j, azimuth in enumerate(azimuths):
+                        self._lut[i, j] = self._lut_plane(
+                            azimuth, parallel, transverse, self.has_unresolved_velocity)
+            finally:
+                self.inc_angle = inc_angle
 
-            # Build the LUT at the near- and far-range incidence angles. RCS
-            # values at intermediate ranges are linearly interpolated in
-            # rcs_lut(). For a scalar incidence angle only one plane is needed.
-            inc_tmp = self.inc_angle
-            self.lut_inc_min = float(np.min(inc_tmp))
-            self.lut_inc_max = float(np.max(inc_tmp))
-            if self.lut_inc_max > self.lut_inc_min:
-                self.lut_inc_weight = np.clip(
-                    (inc_tmp - self.lut_inc_min) /
-                    (self.lut_inc_max - self.lut_inc_min), 0., 1.)
-            else:
-                self.lut_inc_weight = 0.
-
-            self.inc_angle = np.float64(self.lut_inc_min)
-            self.lut_rcs_min = self._build_lut(lut_slope_step)
-            if self.lut_inc_max > self.lut_inc_min:
-                self.inc_angle = np.float64(self.lut_inc_max)
-                self.lut_rcs_max = self._build_lut(lut_slope_step)
-            else:
-                self.lut_rcs_max = self.lut_rcs_min
-            self.inc_angle = inc_tmp
-            print("RCS LUT computed")
-            self.use_lut = True
+    def _lut_steps(self, azimuth, half_span=0.):
+        if self._tilt_covariance is None:
+            # Keep fine sampling where the unsmoothed Bragg cutoff is sharp.
+            return np.deg2rad(.05), .0025, .0025
+        from_wind_axis = abs((azimuth-self.wind_dir+np.pi/2) % np.pi-np.pi/2)
+        if from_wind_axis+half_span > np.deg2rad(30.):
+            # Near crosswind the one-sided spectrum can transfer power sharply
+            # between the branches, even if their sum is smooth.
+            return np.deg2rad(.25), .01, .0025
+        return np.deg2rad(1.), .01, .02
 
     def _tilt_spectrum(self, wavenumber, azimuth):
         relative_azimuth = (azimuth - self.wind_dir + np.pi) % (2*np.pi) - np.pi
@@ -140,7 +177,8 @@ class RCSRomeiser97():
 
     def tilt_metadata(self):
         """Store the configured tilt model and its scene-coordinate covariance."""
-        metadata = {'bragg_unresolved_tilt': int(self.unresolved_tilt)}
+        metadata = {'bragg_unresolved_tilt': int(self.unresolved_tilt),
+                    'bragg_unresolved_velocity': int(self.has_unresolved_velocity)}
         if self.unresolved_tilt:
             covariance = np.zeros((2, 2)) if self._tilt_covariance is None else self._tilt_covariance
             metadata.update(bragg_tilt_cutoff_rad_m=float(self.tilt_cutoff_wavenumber),
@@ -149,65 +187,61 @@ class RCSRomeiser97():
                             bragg_unresolved_slope_cov_xy=float(covariance[0, 1]))
         return metadata
 
-    def _build_lut(self, step):
-        if self._tilt_covariance is None:
-            az, diffx, diffy = np.broadcast_arrays(self.lut_az, self.lut_Diffx, self.lut_Diffy)
-            return self.rcs_numba(az, diffx, diffy)
+    def _range_rate_covariance(self, azimuth):
+        x, y = self._slope_velocity
+        return np.cos(self.inc_angle)*(x*np.cos(azimuth)+y*np.sin(azimuth))
 
-        azimuths = self.lut_az[:, 0, 0]
-        parallel = self.lut_Diffx[0]
-        transverse = self.lut_Diffy[0]
-        nx, ny = parallel.size, transverse.size
-        tables = tuple(np.empty((2, azimuths.size, ny, nx)) for _ in range(2 if self.pol == 'DP' else 1))
-        # Work one azimuth at a time. Extra parallel slopes supply the
-        # Gaussian tails at the edge of the range of resolved slopes.
-        for index, az in enumerate(azimuths):
-            for table, field in zip(tables, self._tilt_lut_plane(az, parallel[0], transverse[:, 0], step)):
-                table[:, index] = field
-        return tables if self.pol == 'DP' else tables[0]
-
-    def _tilt_lut_plane(self, azimuth, parallel, transverse, step):
+    def _lut_plane(self, azimuth, parallel, transverse, with_velocity):
+        step = parallel[1]-parallel[0]
+        p, t = parallel[None, :], transverse[:, None]
         cos_az, sin_az = np.cos(azimuth), np.sin(azimuth)
+        if self._tilt_covariance is None:
+            # Without slope averaging, the table is in scene slope coordinates.
+            x, y = np.broadcast_arrays(p, t)
+            power = self.rcs_numba(azimuth, x, y)
+            if self.pol == 'DP':
+                power = np.concatenate(power, axis=0)
+            return power.transpose(1, 2, 0)
+
         sigma_cells = projected_slope_rms(self._tilt_covariance, azimuth)/step
+        if sigma_cells < 1.:
+            return self._direct_fields(azimuth, cos_az*p-sin_az*t, sin_az*p+cos_az*t,
+                                       with_velocity).transpose(1, 2, 0)
         pad = int(np.ceil(5*sigma_cells))
-        nx = parallel.size
-        p = parallel[0] + np.arange(-pad, nx + pad)[None, :]*step
-        t = transverse[:, None]
-        fields = self.rcs_numba(azimuth, cos_az*p - sin_az*t, sin_az*p + cos_az*t)
-        fields = fields if self.pol == 'DP' else (fields,)
-        if pad:
-            return tuple(gaussian_filter1d(field, sigma_cells, axis=-1, truncate=5.)[..., pad:pad+nx]
-                         for field in fields)
-        return fields
+        p = parallel[0]+np.arange(-pad, parallel.size+pad)[None, :]*step
+        power = self.rcs_numba(azimuth, cos_az*p-sin_az*t, sin_az*p+cos_az*t)
+        if self.pol == 'DP':
+            power = np.concatenate(power, axis=0)
+        interior = slice(pad, pad+parallel.size)
+        average = gaussian_filter1d(power, sigma_cells, axis=-1, truncate=5.)[..., interior]
+        if with_velocity:
+            # Gaussian integration by parts gives E[power * range_rate].
+            derivative = gaussian_filter1d(power, sigma_cells, axis=-1, truncate=5., order=1)
+            moment = derivative[..., interior]*(self._range_rate_covariance(azimuth)/step)
+            average = np.concatenate((average, moment), axis=0)
+        return average.transpose(1, 2, 0)
 
-    def rcs_fixed_look(self, azimuth, diffx, diffy, rmss_x, rmss_y):
-        """Use one tilt LUT plane at a scalar look and incidence angle."""
+    def rcs_fixed_look(self, azimuth, diffx, diffy, rmss_x, rmss_y, *, return_velocity=False):
+        """Use a single LUT plane for a constant incidence and azimuth."""
         if self._tilt_covariance is None:
-            return self.rcs(azimuth, diffx, diffy)
+            return self.rcs(azimuth, diffx, diffy, return_velocity=return_velocity)
         cos_az, sin_az = np.cos(azimuth), np.sin(azimuth)
-        p, t = cos_az*diffx + sin_az*diffy, -sin_az*diffx + cos_az*diffy
-        step = .0025
-
-        # Bound table size when choppy facets give a long slope tail.
-        parallel_limit = 5*max(.01, abs(cos_az)*rmss_x + abs(sin_az)*rmss_y)
-        transverse_limit = 5*max(.01, abs(sin_az)*rmss_x + abs(cos_az)*rmss_y)
-
-        def grid_and_indices(slopes, limit):
-            bound = int(np.ceil(limit/step))
-            indices = np.rint(np.clip(slopes/step, -bound, bound)).astype(np.intp)
-            lo, hi = int(indices.min()), int(indices.max())
-            return np.arange(lo, hi+1)*step, indices-lo
-
-        parallel, p_indices = grid_and_indices(p, parallel_limit)
-        transverse, t_indices = grid_and_indices(t, transverse_limit)
-        fields = self._tilt_lut_plane(azimuth, parallel, transverse, step)
-        powers = tuple(field[:, t_indices, p_indices] for field in fields)
-        outside = (np.abs(p) > parallel_limit) | (np.abs(t) > transverse_limit)
+        p = cos_az*diffx + sin_az*diffy
+        t = -sin_az*diffx + cos_az*diffy
+        _, p_step, t_step = self._lut_steps(azimuth)
+        p_limit = 5*max(.01, abs(cos_az)*rmss_x + abs(sin_az)*rmss_y)
+        t_limit = 5*max(.01, abs(sin_az)*rmss_x + abs(cos_az)*rmss_y)
+        parallel = np.linspace(-p_limit, p_limit, int(np.ceil(2*p_limit/p_step))+1)
+        transverse = np.linspace(-t_limit, t_limit, int(np.ceil(2*t_limit/t_step))+1)
+        with_velocity = return_velocity and self.has_unresolved_velocity
+        plane = self._lut_plane(azimuth, parallel, transverse, with_velocity)
+        axes = np.ravel(self.inc_angle), np.array([azimuth]), transverse, parallel
+        fields = self._sample_lut(plane[None, None], axes, azimuth, p, t, plane.shape[-1])
+        outside = (abs(p) > p_limit) | (abs(t) > t_limit)
         if np.any(outside):
-            exact = self.rcs(azimuth, diffx[outside][None, :], diffy[outside][None, :])
-            for field, values in zip(powers, exact if self.pol == 'DP' else (exact,)):
-                field[:, outside] = values[:, 0]
-        return powers if self.pol == 'DP' else powers[0]
+            fields[:, outside] = self._direct_fields(azimuth, diffx[outside][None, :],
+                                                     diffy[outside][None, :], with_velocity)[:, 0]
+        return self._format_fields(fields, return_velocity)
 
     def _bragg_spectrum(self, wavenumber, direction):
         if self._kudry is not None:
@@ -217,69 +251,73 @@ class RCSRomeiser97():
         return (spectrum / k *
                 spread.models[self.sw_dir_func](k, direction, self.wind_U, self.wind_fetch))
 
-    def rcs(self, az_angle, diffx, diffy):
-        """ Returns RCS map of a surface given its geometry
+    def rcs(self, az_angle, diffx, diffy, *, return_velocity=False):
+        """Return Bragg power and optionally its signed unresolved range rate.
 
-            :param az_angle: Azimuth angle
-            :param diffx: Surface X slope
-            :param diffy: Surface Y slope
+        Power and velocity have the same branch and polarization layout. A
+        disabled or empty unresolved band returns None for the velocity.
         """
         if self.use_lut:
-            return self.rcs_lut(az_angle, diffx, diffy)
+            return self.rcs_lut(az_angle, diffx, diffy, return_velocity=return_velocity)
+        with_velocity = return_velocity and self.has_unresolved_velocity
+        return self._format_fields(self._direct_fields(az_angle, diffx, diffy, with_velocity),
+                                   return_velocity)
+
+    def _direct_fields(self, az_angle, diffx, diffy, with_velocity):
         evaluate = self.rcs_numba if self.numba else self.rcs_classic
         if self._tilt_covariance is None:
-            return evaluate(az_angle, diffx, diffy)
+            powers = evaluate(az_angle, diffx, diffy)
+            return np.concatenate(powers, axis=0) if self.pol == 'DP' else powers
 
-        # The direct backend uses the same Gaussian expectation in slope
-        # coordinates, evaluated with normal quadrature instead of a LUT.
         sigma = projected_slope_rms(self._tilt_covariance, az_angle)
         delta_x, delta_y = sigma*np.cos(az_angle), sigma*np.sin(az_angle)
-        total = None
+        if with_velocity:
+            covariance = self._range_rate_covariance(az_angle)
+            velocity_scale = np.divide(covariance, sigma, out=np.zeros_like(covariance), where=sigma > 0)
+        average = moment = None
         for offset, weight in zip(_TILT_NODES, _TILT_WEIGHTS):
-            powers = evaluate(az_angle, diffx + offset*delta_x, diffy + offset*delta_y)
-            fields = powers if self.pol == 'DP' else (powers,)
-            if total is None:
-                total = [weight*field for field in fields]
+            power = evaluate(az_angle, diffx+offset*delta_x, diffy+offset*delta_y)
+            if self.pol == 'DP':
+                power = np.concatenate(power, axis=0)
+            if average is None:
+                average = weight*power
+                if with_velocity:
+                    moment = (weight*offset*velocity_scale)*power
             else:
-                for accumulator, field in zip(total, fields):
-                    accumulator += weight*field
-        return tuple(total) if self.pol == 'DP' else total[0]
+                average += weight*power
+                if with_velocity:
+                    moment += (weight*offset*velocity_scale)*power
+        return np.concatenate((average, moment), axis=0) if with_velocity else average
 
-    def rcs_lut(self, az_angle, diffx, diffy):
-        """ Returns RCS map of a surface given its geometry
+    def _format_fields(self, fields, return_velocity):
+        power = fields[:self._power_fields]
+        powers = (power[:2], power[2:]) if self.pol == 'DP' else power
+        if not return_velocity:
+            return powers
+        velocity = None
+        if self.has_unresolved_velocity:
+            rate = np.divide(fields[self._power_fields:], power, out=np.zeros_like(power), where=power > 0)
+            velocity = (rate[:2], rate[2:]) if self.pol == 'DP' else rate
+        return powers, velocity
 
-            :param az_angle: Azimuth angle
-            :param diffx: Surface X slope
-            :param diffy: Surface Y slope
-        """
+    def rcs_lut(self, az_angle, diffx, diffy, *, return_velocity=False):
         if self._tilt_covariance is not None:
             cos_az, sin_az = np.cos(az_angle), np.sin(az_angle)
             diffx, diffy = cos_az*diffx + sin_az*diffy, -sin_az*diffx + cos_az*diffy
-        az_ind = (np.round((az_angle - self.lut_az.min()) / (self.lut_az[1,0,0] - self.lut_az[0,0,0]))).astype(int)
-        diffy_ind = (np.round((diffy - self.lut_Diffy[0,0,0])/(self.lut_Diffy[0,1,0]- self.lut_Diffy[0,0,0]))).astype(int)
-        diffx_ind = (np.round((diffx - self.lut_Diffx[0,0,0])/(self.lut_Diffx[0,0,1]- self.lut_Diffx[0,0,0]))).astype(int)
-        diffy_ind = np.where(diffy_ind > 0, diffy_ind, 0)
-        diffx_ind = np.where(diffx_ind > 0, diffx_ind, 0)
-        diffy_ind = np.where(diffy_ind < self.lut_Diffy.shape[1], diffy_ind, self.lut_Diffy.shape[1]-1)
-        diffx_ind = np.where(diffx_ind < self.lut_Diffx.shape[2], diffx_ind, self.lut_Diffx.shape[2]-1)
+        n_fields = self._lut.shape[-1] if return_velocity else self._power_fields
+        fields = self._sample_lut(self._lut, self._lut_axes, az_angle, diffx, diffy, n_fields)
+        return self._format_fields(fields, return_velocity)
 
-        def lookup(lut):
-            return lut[:, az_ind, diffy_ind, diffx_ind]
-
-        def interpolate(lut_min, lut_max):
-            rcs_min = lookup(lut_min)
-            if lut_max is lut_min:
-                return rcs_min
-            return (rcs_min + self.lut_inc_weight *
-                    (lookup(lut_max) - rcs_min))
-
-        if self.pol == 'DP':
-            return (interpolate(self.lut_rcs_min[0],
-                                self.lut_rcs_max[0]),
-                    interpolate(self.lut_rcs_min[1],
-                                self.lut_rcs_max[1]))
-        else:
-            return interpolate(self.lut_rcs_min, self.lut_rcs_max)
+    def _sample_lut(self, table, axes, azimuth, parallel, transverse, n_fields):
+        coordinates = (self.inc_angle, azimuth, transverse, parallel)
+        shape = np.broadcast_shapes(*(np.shape(axis) for axis in coordinates))
+        rows = shape[0] if len(shape) > 1 else 1
+        incidence, azimuth, transverse, parallel = [
+            np.broadcast_to(axis, shape).reshape(rows, -1) for axis in coordinates]
+        origin = np.array([axis[0] for axis in axes])
+        inverse_steps = np.array([1/(axis[1]-axis[0]) if axis.size > 1 else 0. for axis in axes])
+        return _linear_lut(table, incidence, azimuth, transverse, parallel,
+                           origin, inverse_steps, n_fields).reshape((n_fields, *shape))
 
     def rcs_classic(self, az_angle, diffx, diffy):
         """ Returns RCS map of a surface given its geometry

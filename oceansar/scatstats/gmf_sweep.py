@@ -32,7 +32,8 @@ def _wind_gmfs(wind, *, cfg, seeds, naz, cases):
                                  ntimes=1, hmtf_model=model)
             if len(cases) > 1 and not paired:
                 facet_count = radar.surface.Nx*radar.surface.Ny
-                values_per_facet = 2*len(radar.pols) + int(radar.specular is not None)
+                branches = 4 if radar.bragg is not None and radar.bragg.has_unresolved_velocity else 2
+                values_per_facet = branches*len(radar.pols) + int(radar.specular is not None)
                 if naz*facet_count*values_per_facet*8 <= _SCATTERING_CACHE_LIMIT:
                     scattering = {}
             gmf = radar.gmf_dataset([radar.incidence_deg], naz, wind_relative=True,
